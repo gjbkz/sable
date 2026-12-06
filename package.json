@@ -46,7 +46,7 @@
 		"middleware-static-livereload": "1.5.3"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.6.9",
+		"@biomejs/biome": "2.6.10",
 		"@types/connect": "3.4.38",
 		"@types/node": "25.9.12",
 		"esbuild": "0.28.2",
