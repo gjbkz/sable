@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.0 (2026-12-29)
+
+### Breaking Changes
+
+- approve network devices in the terminal ([db6add9](https://github.com/gjbkz/sable/commit/db6add970b8361818ebf0f75b4a991e5617a045c))
+
 ## v0.7.0 (2026-12-29)
 
 ### Breaking Changes
