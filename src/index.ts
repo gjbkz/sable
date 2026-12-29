@@ -1,12 +1,14 @@
+import { randomBytes } from "node:crypto";
 import * as http from "node:http";
 import connect from "connect";
 import * as staticLivereload from "middleware-static-livereload";
 import {
-	assertFileOperationsAreLocal,
 	defaultHost,
 	defaultMaxFileOperationBytes,
+	isLoopbackHost,
 	pathGuard,
 	protectFileOperations,
+	tokenGuard,
 } from "./security.ts";
 
 export { LogLevel } from "middleware-static-livereload";
@@ -75,8 +77,13 @@ export const startServer = async (
 			"maxFileOperationBytes must be a positive safe integer",
 		);
 	}
-	assertFileOperationsAreLocal(host, options.fileOperations ?? false);
+	const token = isLoopbackHost(host)
+		? null
+		: randomBytes(24).toString("base64url");
 	const app = connect();
+	if (token !== null) {
+		app.use(tokenGuard(token));
+	}
 	app.use(pathGuard);
 	for (const middleware of options.middlewares || []) {
 		app.use(middleware);
@@ -97,7 +104,8 @@ export const startServer = async (
 				const { address, family, port } = addressInfo;
 				const portSuffix = port === 80 ? "" : `:${port}`;
 				const hostname = family === "IPv6" ? `[${address}]` : host;
-				process.stdout.write(`http://${hostname}${portSuffix}\n`);
+				const tokenSuffix = token === null ? "" : `/?token=${token}`;
+				process.stdout.write(`http://${hostname}${portSuffix}${tokenSuffix}\n`);
 			}
 			resolve(server);
 		});

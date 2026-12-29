@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type * as http from "node:http";
 import { isIP } from "node:net";
 import { Transform } from "node:stream";
@@ -83,15 +84,60 @@ export const isLoopbackHost = (host: string): boolean => {
 	return normalizedHost.startsWith("::ffff:127.");
 };
 
-export const assertFileOperationsAreLocal = (
-	host: string,
-	fileOperations: FileOperations,
-) => {
-	if (hasFileOperations(fileOperations) && !isLoopbackHost(host)) {
-		throw new Error(
-			"File operations require a loopback host (127.0.0.1, ::1, or localhost)",
+export const tokenGuard = (token: string): HandleFunction => {
+	const expected = Buffer.from(token);
+	const matches = (value: string | null) => {
+		if (value === null) {
+			return false;
+		}
+		const actual = Buffer.from(value);
+		return (
+			actual.length === expected.length && timingSafeEqual(actual, expected)
 		);
-	}
+	};
+	return (req, res, next) => {
+		let requestUrl: URL;
+		try {
+			requestUrl = new URL(req.url || "/", "http://localhost");
+		} catch {
+			sendError(res, 401, "Unauthorized");
+			return;
+		}
+		const cookieName = `sable-${req.socket.localPort}`;
+		if (matches(requestUrl.searchParams.get("token"))) {
+			res.setHeader(
+				"Set-Cookie",
+				`${cookieName}=${token}; HttpOnly; SameSite=Strict; Path=/`,
+			);
+			if (req.method === "GET" || req.method === "HEAD") {
+				requestUrl.searchParams.delete("token");
+				res.statusCode = 302;
+				const pathname = requestUrl.pathname;
+				res.setHeader(
+					"Location",
+					`${pathname.startsWith("//") ? "/." : ""}${pathname}${requestUrl.search}`,
+				);
+				res.end();
+				return;
+			}
+			next();
+			return;
+		}
+		const cookies = (req.headers.cookie || "").split(";");
+		if (
+			cookies.some((cookie) => {
+				const trimmed = cookie.trim();
+				return (
+					trimmed.startsWith(`${cookieName}=`) &&
+					matches(trimmed.slice(cookieName.length + 1))
+				);
+			})
+		) {
+			next();
+			return;
+		}
+		sendError(res, 401, "Unauthorized");
+	};
 };
 
 const isFileOperationRequest = (req: http.IncomingMessage): boolean => {
