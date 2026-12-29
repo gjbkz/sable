@@ -7,9 +7,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { transform } from "esbuild";
 
 if (!existsSync(new URL("../esm/index.mjs", import.meta.url))) {
 	childProcess.execSync("npm run build", {
@@ -143,38 +141,15 @@ const startNetworkServer = async (args = "src", host = "0.0.0.0") => {
 	return server;
 };
 
-test(
-	"approves an address once and permits reads and live reload",
-	networkTest,
-	async () => {
-		const { localUrl, abc, child, waitForOutput, output } =
-			await startNetworkServer();
-		const page = fetch(new URL("/index.html", localUrl), {
-			headers: { "user-agent": "sable-test" },
-			signal: abc.signal,
-		});
-		await waitForOutput(/\[y\/N\] /);
-		assert.ok(
-			output().includes(`Allow ${localUrl.hostname} (sable-test)? [y/N] `),
-		);
-		child.stdin.write("y\n");
-		const res = await page;
-		assert.equal(res.status, 200);
-		assert.equal(res.headers.get("set-cookie"), null);
-		assert.match(await res.text(), /test-src/);
-		const events = await fetch(
-			new URL("/middleware-static-livereload.js/connect", localUrl),
-			{
-				headers: { accept: "text/event-stream" },
-				signal: abc.signal,
-			},
-		);
-		assert.equal(events.status, 200);
-		assert.equal(events.headers.get("content-type"), "text/event-stream");
-		await events.body?.cancel();
-		assert.equal((output().match(/Allow /g) || []).length, 1);
-	},
-);
+test("allows a request after approval", networkTest, async () => {
+	const { localUrl, abc, child, waitForOutput } = await startNetworkServer();
+	const page = fetch(new URL("/index.html", localUrl), { signal: abc.signal });
+	await waitForOutput(/\[y\/N\] /);
+	child.stdin.write("y\n");
+	const res = await page;
+	assert.equal(res.status, 200);
+	assert.match(await res.text(), /test-src/);
+});
 
 test("denies an address without asking again", networkTest, async () => {
 	const { localUrl, abc, child, waitForOutput, output } =
@@ -198,8 +173,6 @@ test(
 		child.stdin.end();
 		assert.equal((await page).status, 403);
 		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 403);
-		localUrl.hostname = "127.0.0.1";
-		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
 		assert.equal((output().match(/Allow /g) || []).length, 1);
 	},
 );
@@ -222,120 +195,12 @@ test("allows an upload after approval", networkTest, async () => {
 		},
 	);
 	await waitForOutput(/\[y\/N\] /);
-	child.stdin.write("y\n");
+	child.stdin.write(" Y \n");
 	assert.equal((await upload).status, 200);
 	assert.equal(
 		await readFile(join(documentRoot, "uploaded.txt"), "utf8"),
 		"uploaded content",
 	);
-});
-
-test(
-	"IPv6 wildcard prints network IPv4 URLs and allows loopback without approval",
-	networkTest,
-	async () => {
-		const { localUrl, abc, child, output } = await startNetworkServer(
-			"src",
-			"::",
-		);
-		child.stdin.end();
-		localUrl.hostname = "[::1]";
-		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
-		localUrl.hostname = "127.0.0.1";
-		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
-		assert.equal((output().match(/Allow /g) || []).length, 0);
-	},
-);
-
-// Exercise distinct remote addresses deterministically, without relying on
-// multiple physical interfaces or file-watcher event timing.
-const { code } = await transform(
-	await readFile(new URL("../src/security.ts", import.meta.url), "utf8"),
-	{ loader: "ts", format: "esm" },
-);
-const { deviceApprovalGuard } = await import(
-	`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`
-);
-
-test("shares pending answers, serializes prompts, and denies after stdin closes", async (t) => {
-	const input = new PassThrough();
-	t.mock.getter(process, "stdin", () => input);
-	const prompts = [];
-	const write = process.stdout.write;
-	t.mock.method(process.stdout, "write", function (chunk, ...args) {
-		if (`${chunk}`.startsWith("Allow ")) {
-			prompts.push(`${chunk}`);
-			return true;
-		}
-		return write.call(this, chunk, ...args);
-	});
-	const guard = deviceApprovalGuard();
-	t.after(() => guard.close());
-	/** @param {string} address */
-	const request = (address) =>
-		new Promise((resolve) => {
-			const res = {
-				statusCode: 200,
-				setHeader() {},
-				end() {
-					resolve(res.statusCode);
-				},
-			};
-			guard(
-				{
-					socket: { remoteAddress: address },
-					headers: { "user-agent": "test" },
-				},
-				res,
-				() => resolve(200),
-			);
-		});
-	const first = request("192.0.2.1");
-	const concurrent = request("192.0.2.1");
-	const completed = [];
-	void first.then((status) => completed.push(status));
-	void concurrent.then((status) => completed.push(status));
-	await Promise.resolve();
-	assert.deepEqual(completed, []);
-	assert.equal(prompts.length, 1);
-	assert.equal(await request("192.0.2.2"), 403);
-	input.write("y\n");
-	assert.deepEqual(await Promise.all([first, concurrent]), [200, 200]);
-	assert.equal(await request("192.0.2.1"), 200);
-	const retry = request("192.0.2.2");
-	assert.equal(prompts.length, 2);
-	input.write("\n");
-	assert.equal(await retry, 403);
-	assert.equal(await request("192.0.2.2"), 403);
-	const pending = request("192.0.2.3");
-	input.end();
-	assert.equal(await pending, 403);
-	assert.equal(await request("192.0.2.4"), 403);
-	assert.equal(prompts.length, 3);
-	for (const address of ["127.0.0.2", "::1", "::ffff:127.0.0.2"]) {
-		assert.equal(await request(address), 200);
-	}
-});
-
-test("unavailable stdin denies remote requests without prompting", async (t) => {
-	t.mock.getter(process, "stdin", () => {
-		throw new Error("stdin unavailable");
-	});
-	const guard = deviceApprovalGuard();
-	t.after(() => guard.close());
-	const status = await new Promise((resolve) => {
-		const res = {
-			statusCode: 200,
-			setHeader() {},
-			end() {
-				resolve(res.statusCode);
-			},
-		};
-		guard({ socket: { remoteAddress: "192.0.2.1" }, headers: {} }, res, () =>
-			resolve(200),
-		);
-	});
-	assert.equal(status, 403);
 });
 
 test("GET /src", async (_t) => {

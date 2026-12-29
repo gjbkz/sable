@@ -91,8 +91,8 @@ interface SableOptions extends Partial<MiddlewareOptions> {
 
 Sable listens on `127.0.0.1` by default. With `--host 0.0.0.0` or `--host ::`,
 Sable prints URLs for the server's network addresses. Open one on another device;
-the terminal asks `Allow <address> (<User-Agent>)? [y/N]`. Enter `y` to allow that
-IP address, including enabled file operations. Any other answer denies it. The
+the terminal asks `Allow <address> (<User-Agent>)? [y/N]`. Enter `y` or `Y` to allow
+that IP address, including enabled file operations. Any other answer denies it. The
 answer is remembered until the server stops. Loopback requests always pass.
 Without stdin, non-loopback requests are denied.
 

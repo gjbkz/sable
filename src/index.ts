@@ -110,6 +110,9 @@ export const startServer = async (
 									.map((entry) => entry.address),
 							)
 						: [family === "IPv6" ? `[${address}]` : host];
+				if (hostnames.length === 0) {
+					hostnames.push(family === "IPv6" ? `[${address}]` : host);
+				}
 				for (const hostname of new Set(hostnames)) {
 					process.stdout.write(`http://${hostname}${portSuffix}\n`);
 				}

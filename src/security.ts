@@ -1,6 +1,6 @@
 import type * as http from "node:http";
 import { isIP } from "node:net";
-import { createInterface, type Interface } from "node:readline";
+import { createInterface } from "node:readline";
 import { Transform } from "node:stream";
 
 type NextFunction = (err?: unknown) => void;
@@ -87,8 +87,10 @@ export const isLoopbackHost = (host: string): boolean => {
 export const deviceApprovalGuard = () => {
 	const allowed = new Set<string>();
 	const denied = new Set<string>();
-	let reader: Interface | undefined;
-	let closed = false;
+	const input = process.stdin;
+	const reader = createInterface({ input, output: process.stdout });
+	// Already-ended input does not replay readline's close event.
+	let closed = input.readableEnded || input.destroyed || !input.readable;
 	let pending:
 		| {
 				address: string;
@@ -99,35 +101,25 @@ export const deviceApprovalGuard = () => {
 	const close = () => {
 		closed = true;
 		pending?.settle("");
-		reader?.close();
+		reader.close();
 	};
+	reader.once("close", close);
+	if (closed) {
+		reader.close();
+	}
 	const ask = (address: string, userAgent: string) => {
 		let resolve!: (approved: boolean) => void;
 		const result = new Promise<boolean>((done) => {
 			resolve = done;
 		});
 		const settle = (answer: string) => {
-			const approved = answer === "y";
+			const approved = answer.trim().toLowerCase() === "y";
 			(approved ? allowed : denied).add(address);
 			pending = undefined;
 			resolve(approved);
 		};
 		pending = { address, result, settle };
-		try {
-			if (!reader) {
-				const input = process.stdin;
-				if (input.destroyed || input.readableEnded || !input.readable) {
-					close();
-					return result;
-				}
-				reader = createInterface({ input, output: process.stdout });
-				reader.once("close", close);
-				reader.once("error", close);
-			}
-			reader.question(`Allow ${address} (${userAgent})? [y/N] `, settle);
-		} catch {
-			close();
-		}
+		reader.question(`Allow ${address} (${userAgent})? [y/N] `, settle);
 		return result;
 	};
 	const middleware: HandleFunction = (req, res, next) => {
