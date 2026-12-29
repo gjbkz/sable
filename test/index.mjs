@@ -261,9 +261,13 @@ test("shares pending answers, serializes prompts, and denies after stdin closes"
 	const input = new PassThrough();
 	t.mock.getter(process, "stdin", () => input);
 	const prompts = [];
-	t.mock.method(process.stdout, "write", (chunk) => {
-		prompts.push(`${chunk}`);
-		return true;
+	const write = process.stdout.write;
+	t.mock.method(process.stdout, "write", function (chunk, ...args) {
+		if (`${chunk}`.startsWith("Allow ")) {
+			prompts.push(`${chunk}`);
+			return true;
+		}
+		return write.call(this, chunk, ...args);
 	});
 	const guard = deviceApprovalGuard();
 	t.after(() => guard.close());
