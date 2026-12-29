@@ -3,6 +3,9 @@
 import * as assert from "node:assert/strict";
 import * as childProcess from "node:child_process";
 import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as stream from "node:stream";
 import { test } from "node:test";
 
@@ -12,7 +15,6 @@ if (!existsSync(new URL("../esm/index.mjs", import.meta.url))) {
 		stdio: "inherit",
 	});
 }
-const { startServer } = await import("../esm/index.mjs");
 
 const cwd = new URL(".", import.meta.url);
 /** @type {Set<{name: string, fn: () => void | Promise<void>}>} */
@@ -122,10 +124,84 @@ test.after(async () => {
 
 let port = 9200;
 
-test("rejects file operations on non-loopback hosts", async () => {
-	await assert.rejects(
-		startServer({ host: "0.0.0.0", fileOperations: true }),
-		/require a loopback host/,
+/** @param {string} [args] */
+const startNetworkServer = async (args = "src") => {
+	const { localUrl, abc } = await start(
+		`sable --host 0.0.0.0 --port ${port++} ${args}`,
+	);
+	const token = localUrl.searchParams.get("token");
+	assert.ok(token);
+	localUrl.hostname = "127.0.0.1";
+	return { localUrl, abc, cookie: `sable-${localUrl.port}=${token}` };
+};
+
+test("rejects a non-loopback request without a token", async () => {
+	const { localUrl, abc } = await startNetworkServer();
+	const res = await fetch(new URL("/", localUrl), { signal: abc.signal });
+	assert.equal(res.status, 401);
+});
+
+test("rejects a wrong token", async () => {
+	const { localUrl, abc } = await startNetworkServer();
+	localUrl.searchParams.set("token", "wrong");
+	const res = await fetch(localUrl, { signal: abc.signal });
+	assert.equal(res.status, 401);
+});
+
+test("rejects a wrong cookie", async () => {
+	const { localUrl, abc } = await startNetworkServer();
+	const res = await fetch(new URL("/", localUrl), {
+		headers: { cookie: `sable-${localUrl.port}=wrong` },
+		signal: abc.signal,
+	});
+	assert.equal(res.status, 401);
+});
+
+test("exchanges a GET query token for a cookie and redirects without the token", async () => {
+	const { localUrl, abc, cookie } = await startNetworkServer();
+	localUrl.pathname = "/index.html";
+	localUrl.searchParams.set("keep", "value");
+	const res = await fetch(localUrl, { redirect: "manual", signal: abc.signal });
+	assert.equal(res.status, 302);
+	assert.equal(res.headers.get("location"), "/index.html?keep=value");
+	assert.equal(
+		res.headers.get("set-cookie"),
+		`${cookie}; HttpOnly; SameSite=Strict; Path=/`,
+	);
+});
+
+test("allows a request with the matching cookie", async () => {
+	const { localUrl, abc, cookie } = await startNetworkServer();
+	const res = await fetch(new URL("/index.html", localUrl), {
+		headers: { cookie },
+		signal: abc.signal,
+	});
+	assert.equal(res.status, 200);
+	assert.match(await res.text(), /test-src/);
+});
+
+test("allows an upload with the cookie on a non-loopback host", async () => {
+	const documentRoot = await mkdtemp(join(tmpdir(), "sable-token-"));
+	closeFunctions.add({
+		name: "temporary document root",
+		fn: () => rm(documentRoot, { recursive: true, force: true, maxRetries: 3 }),
+	});
+	const { localUrl, abc, cookie } = await startNetworkServer(
+		`--fileOperations "${documentRoot}"`,
+	);
+	const res = await fetch(
+		new URL("/?_mslAction=upload&name=uploaded.txt", localUrl),
+		{
+			method: "POST",
+			headers: { cookie },
+			body: "uploaded content",
+			signal: abc.signal,
+		},
+	);
+	assert.equal(res.status, 200);
+	assert.equal(
+		await readFile(join(documentRoot, "uploaded.txt"), "utf8"),
+		"uploaded content",
 	);
 });
 
@@ -152,8 +228,10 @@ test("GET /", async (_t) => {
 	const command = `sable --verbose --port ${port++}`;
 	const { localUrl, abc } = await start(command);
 	assert.equal(localUrl.hostname, "127.0.0.1");
+	assert.equal(localUrl.search, "");
 	const res = await fetch(new URL("/", localUrl), { signal: abc.signal });
 	assert.equal(res.status, 200);
+	assert.equal(res.headers.get("set-cookie"), null);
 });
 
 test("rejects paths that escape documentRoot", async (_t) => {

@@ -89,13 +89,13 @@ interface SableOptions extends Partial<MiddlewareOptions> {
 
 ### Security
 
-Sable listens on `127.0.0.1` by default. To make a read-only server available
-to other devices, explicitly pass `--host 0.0.0.0` or `--host ::`. Anyone who
-can reach that address can read the files under `documentRoot`, so do not serve
-directories containing secrets.
+Sable listens on `127.0.0.1` by default. With `--host 0.0.0.0` or `--host ::`,
+Sable prints a URL with a random token at startup; open it using the server's
+network address. Every request, including file operations, then requires that
+token, which is kept in a cookie. The token and files travel over plain HTTP,
+so use a trusted network and do not serve directories containing secrets.
 
-File upload, deletion, and text upload are restricted to loopback hosts. File
-operation requests are also limited to the same origin and to a 10 MiB body by
+File operation requests are limited to the same origin and to a 10 MiB body by
 default. Use `maxFileOperationBytes` to choose a different positive limit.
 
 [middleware-static-livereload]: https://github.com/kei-ito/middleware-static-livereload#options
