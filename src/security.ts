@@ -1,6 +1,6 @@
-import { timingSafeEqual } from "node:crypto";
 import type * as http from "node:http";
 import { isIP } from "node:net";
+import { createInterface, type Interface } from "node:readline";
 import { Transform } from "node:stream";
 
 type NextFunction = (err?: unknown) => void;
@@ -84,60 +84,81 @@ export const isLoopbackHost = (host: string): boolean => {
 	return normalizedHost.startsWith("::ffff:127.");
 };
 
-export const tokenGuard = (token: string): HandleFunction => {
-	const expected = Buffer.from(token);
-	const matches = (value: string | null) => {
-		if (value === null) {
-			return false;
-		}
-		const actual = Buffer.from(value);
-		return (
-			actual.length === expected.length && timingSafeEqual(actual, expected)
-		);
+export const deviceApprovalGuard = () => {
+	const allowed = new Set<string>();
+	const denied = new Set<string>();
+	let reader: Interface | undefined;
+	let closed = false;
+	let pending:
+		| {
+				address: string;
+				result: Promise<boolean>;
+				settle: (answer: string) => void;
+		  }
+		| undefined;
+	const close = () => {
+		closed = true;
+		pending?.settle("");
+		reader?.close();
 	};
-	return (req, res, next) => {
-		let requestUrl: URL;
+	const ask = (address: string, userAgent: string) => {
+		let resolve!: (approved: boolean) => void;
+		const result = new Promise<boolean>((done) => {
+			resolve = done;
+		});
+		const settle = (answer: string) => {
+			const approved = answer === "y";
+			(approved ? allowed : denied).add(address);
+			pending = undefined;
+			resolve(approved);
+		};
+		pending = { address, result, settle };
 		try {
-			requestUrl = new URL(req.url || "/", "http://localhost");
+			if (!reader) {
+				const input = process.stdin;
+				if (input.destroyed || input.readableEnded || !input.readable) {
+					close();
+					return result;
+				}
+				reader = createInterface({ input, output: process.stdout });
+				reader.once("close", close);
+				reader.once("error", close);
+			}
+			reader.question(`Allow ${address} (${userAgent})? [y/N] `, settle);
 		} catch {
-			sendError(res, 401, "Unauthorized");
+			close();
+		}
+		return result;
+	};
+	const middleware: HandleFunction = (req, res, next) => {
+		const address = req.socket.remoteAddress;
+		if (address && (isLoopbackHost(address) || allowed.has(address))) {
+			next();
 			return;
 		}
-		const cookieName = `sable-${req.socket.localPort}`;
-		if (matches(requestUrl.searchParams.get("token"))) {
-			res.setHeader(
-				"Set-Cookie",
-				`${cookieName}=${token}; HttpOnly; SameSite=Strict; Path=/`,
-			);
-			if (req.method === "GET" || req.method === "HEAD") {
-				requestUrl.searchParams.delete("token");
-				res.statusCode = 302;
-				const pathname = requestUrl.pathname;
-				res.setHeader(
-					"Location",
-					`${pathname.startsWith("//") ? "/." : ""}${pathname}${requestUrl.search}`,
-				);
-				res.end();
+		if (
+			!address ||
+			denied.has(address) ||
+			closed ||
+			(pending && pending.address !== address)
+		) {
+			sendError(res, 403, "Forbidden");
+			return;
+		}
+		const result =
+			pending?.result ?? ask(address, req.headers["user-agent"] || "");
+		void result.then((approved) => {
+			if (res.destroyed) {
 				return;
 			}
-			next();
-			return;
-		}
-		const cookies = (req.headers.cookie || "").split(";");
-		if (
-			cookies.some((cookie) => {
-				const trimmed = cookie.trim();
-				return (
-					trimmed.startsWith(`${cookieName}=`) &&
-					matches(trimmed.slice(cookieName.length + 1))
-				);
-			})
-		) {
-			next();
-			return;
-		}
-		sendError(res, 401, "Unauthorized");
+			if (approved) {
+				next();
+			} else {
+				sendError(res, 403, "Forbidden");
+			}
+		});
 	};
+	return Object.assign(middleware, { close });
 };
 
 const isFileOperationRequest = (req: http.IncomingMessage): boolean => {

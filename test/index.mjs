@@ -2,12 +2,14 @@
 //@ts-check
 import * as assert from "node:assert/strict";
 import * as childProcess from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import * as stream from "node:stream";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { transform } from "esbuild";
 
 if (!existsSync(new URL("../esm/index.mjs", import.meta.url))) {
 	childProcess.execSync("npm run build", {
@@ -32,7 +34,6 @@ const onClose = async () => {
 
 /**
  * @param {string} command
- * @returns {Promise<{localUrl: URL, abc: AbortController}>}
  */
 const start = async (command) => {
 	const abc = new AbortController();
@@ -63,44 +64,30 @@ const start = async (command) => {
 		console.info(`stopped ${child.pid} (${process.platform})`);
 	};
 	abc.signal.addEventListener("abort", kill);
-	const localUrl = await new Promise((resolve, reject) => {
-		/** @type {Array<Buffer>} */
-		const chunks = [];
-		let totalLength = 0;
-		const watcher = new stream.Writable({
-			write(chunk, _encoding, callback) {
-				console.info(`${chunk}`);
-				check(chunk);
-				callback();
-			},
-			final(callback) {
-				reject(
-					new Error(
-						[
-							`Failed to get a local URL: ${Buffer.concat(chunks, totalLength)}`.trim(),
-							`command: ${command}`,
-						].join("\n"),
-					),
-				);
-				callback();
-			},
-		});
-		/** @param {Buffer} chunk */
-		const check = (chunk) => {
-			chunks.push(chunk);
-			totalLength += chunk.length;
-			const concatenated = Buffer.concat(chunks, totalLength);
-			const matched = /http:\/\/\S+/.exec(`${concatenated}`);
-			if (matched) {
-				child.stdout.unpipe(watcher);
-				child.stderr.unpipe(watcher);
-				resolve(new URL(matched[0]));
-			}
-		};
-		child.stdout.pipe(watcher);
-		child.stderr.pipe(watcher);
+	let output = "";
+	child.stdout.on("data", (chunk) => {
+		output += chunk;
 	});
-	return { localUrl, abc };
+	child.stderr.on("data", (chunk) => {
+		output += chunk;
+	});
+	/** @param {RegExp} pattern */
+	const waitForOutput = async (pattern) => {
+		while (!pattern.test(output)) {
+			await once(child.stdout, "data", { signal: abc.signal });
+		}
+		return output;
+	};
+	await waitForOutput(/http:\/\/\S+/);
+	const matched = /http:\/\/\S+/.exec(output);
+	assert.ok(matched);
+	return {
+		localUrl: new URL(matched[0]),
+		abc,
+		child,
+		waitForOutput,
+		output: () => output,
+	};
 };
 
 test.before(() => {
@@ -124,85 +111,227 @@ test.after(async () => {
 
 let port = 9200;
 
-/** @param {string} [args] */
-const startNetworkServer = async (args = "src") => {
-	const { localUrl, abc } = await start(
-		`sable --host 0.0.0.0 --port ${port++} ${args}`,
+const networkAddresses = [
+	...new Set(
+		Object.values(networkInterfaces()).flatMap((entries) =>
+			(entries || [])
+				.filter((entry) => entry.family === "IPv4" && !entry.internal)
+				.map((entry) => entry.address),
+		),
+	),
+];
+const networkTest = { skip: networkAddresses.length === 0 };
+
+/** @param {string} [args] @param {string} [host] */
+const startNetworkServer = async (args = "src", host = "0.0.0.0") => {
+	const server = await start(`sable --host ${host} --port ${port++} ${args}`);
+	for (const address of networkAddresses) {
+		await server.waitForOutput(
+			new RegExp(
+				`http://${address.replaceAll(".", "\\.")}:${server.localUrl.port}`,
+			),
+		);
+	}
+	const urls = [...server.output().matchAll(/http:\/\/\S+/g)].map(
+		([url]) => new URL(url),
 	);
-	const token = localUrl.searchParams.get("token");
-	assert.ok(token);
-	localUrl.hostname = "127.0.0.1";
-	return { localUrl, abc, cookie: `sable-${localUrl.port}=${token}` };
+	assert.deepEqual(
+		urls.map((url) => url.hostname).sort(),
+		[...networkAddresses].sort(),
+	);
+	assert.ok(urls.every((url) => url.search === ""));
+	return server;
 };
 
-test("rejects a non-loopback request without a token", async () => {
-	const { localUrl, abc } = await startNetworkServer();
-	const res = await fetch(new URL("/", localUrl), { signal: abc.signal });
-	assert.equal(res.status, 401);
+test(
+	"approves an address once and permits reads and live reload",
+	networkTest,
+	async () => {
+		const { localUrl, abc, child, waitForOutput, output } =
+			await startNetworkServer();
+		const page = fetch(new URL("/index.html", localUrl), {
+			headers: { "user-agent": "sable-test" },
+			signal: abc.signal,
+		});
+		await waitForOutput(/\[y\/N\] /);
+		assert.ok(
+			output().includes(`Allow ${localUrl.hostname} (sable-test)? [y/N] `),
+		);
+		child.stdin.write("y\n");
+		const res = await page;
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("set-cookie"), null);
+		assert.match(await res.text(), /test-src/);
+		const events = await fetch(
+			new URL("/middleware-static-livereload.js/connect", localUrl),
+			{
+				headers: { accept: "text/event-stream" },
+				signal: abc.signal,
+			},
+		);
+		assert.equal(events.status, 200);
+		assert.equal(events.headers.get("content-type"), "text/event-stream");
+		await events.body?.cancel();
+		assert.equal((output().match(/Allow /g) || []).length, 1);
+	},
+);
+
+test("denies an address without asking again", networkTest, async () => {
+	const { localUrl, abc, child, waitForOutput, output } =
+		await startNetworkServer();
+	const page = fetch(localUrl, { signal: abc.signal });
+	await waitForOutput(/\[y\/N\] /);
+	child.stdin.write("n\n");
+	assert.equal((await page).status, 403);
+	assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 403);
+	assert.equal((output().match(/Allow /g) || []).length, 1);
 });
 
-test("rejects a wrong token", async () => {
-	const { localUrl, abc } = await startNetworkServer();
-	localUrl.searchParams.set("token", "wrong");
-	const res = await fetch(localUrl, { signal: abc.signal });
-	assert.equal(res.status, 401);
-});
+test(
+	"closed stdin denies pending and later requests",
+	networkTest,
+	async () => {
+		const { localUrl, abc, child, waitForOutput, output } =
+			await startNetworkServer();
+		const page = fetch(localUrl, { signal: abc.signal });
+		await waitForOutput(/\[y\/N\] /);
+		child.stdin.end();
+		assert.equal((await page).status, 403);
+		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 403);
+		localUrl.hostname = "127.0.0.1";
+		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
+		assert.equal((output().match(/Allow /g) || []).length, 1);
+	},
+);
 
-test("rejects a wrong cookie", async () => {
-	const { localUrl, abc } = await startNetworkServer();
-	const res = await fetch(new URL("/", localUrl), {
-		headers: { cookie: `sable-${localUrl.port}=wrong` },
-		signal: abc.signal,
-	});
-	assert.equal(res.status, 401);
-});
-
-test("exchanges a GET query token for a cookie and redirects without the token", async () => {
-	const { localUrl, abc, cookie } = await startNetworkServer();
-	localUrl.pathname = "/index.html";
-	localUrl.searchParams.set("keep", "value");
-	const res = await fetch(localUrl, { redirect: "manual", signal: abc.signal });
-	assert.equal(res.status, 302);
-	assert.equal(res.headers.get("location"), "/index.html?keep=value");
-	assert.equal(
-		res.headers.get("set-cookie"),
-		`${cookie}; HttpOnly; SameSite=Strict; Path=/`,
-	);
-});
-
-test("allows a request with the matching cookie", async () => {
-	const { localUrl, abc, cookie } = await startNetworkServer();
-	const res = await fetch(new URL("/index.html", localUrl), {
-		headers: { cookie },
-		signal: abc.signal,
-	});
-	assert.equal(res.status, 200);
-	assert.match(await res.text(), /test-src/);
-});
-
-test("allows an upload with the cookie on a non-loopback host", async () => {
-	const documentRoot = await mkdtemp(join(tmpdir(), "sable-token-"));
+test("allows an upload after approval", networkTest, async () => {
+	const documentRoot = await mkdtemp(join(tmpdir(), "sable-approval-"));
 	closeFunctions.add({
 		name: "temporary document root",
 		fn: () => rm(documentRoot, { recursive: true, force: true, maxRetries: 3 }),
 	});
-	const { localUrl, abc, cookie } = await startNetworkServer(
+	const { localUrl, abc, child, waitForOutput } = await startNetworkServer(
 		`--fileOperations "${documentRoot}"`,
 	);
-	const res = await fetch(
+	const upload = fetch(
 		new URL("/?_mslAction=upload&name=uploaded.txt", localUrl),
 		{
 			method: "POST",
-			headers: { cookie },
 			body: "uploaded content",
 			signal: abc.signal,
 		},
 	);
-	assert.equal(res.status, 200);
+	await waitForOutput(/\[y\/N\] /);
+	child.stdin.write("y\n");
+	assert.equal((await upload).status, 200);
 	assert.equal(
 		await readFile(join(documentRoot, "uploaded.txt"), "utf8"),
 		"uploaded content",
 	);
+});
+
+test(
+	"IPv6 wildcard prints network IPv4 URLs and allows loopback without approval",
+	networkTest,
+	async () => {
+		const { localUrl, abc, child, output } = await startNetworkServer(
+			"src",
+			"::",
+		);
+		child.stdin.end();
+		localUrl.hostname = "[::1]";
+		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
+		localUrl.hostname = "127.0.0.1";
+		assert.equal((await fetch(localUrl, { signal: abc.signal })).status, 200);
+		assert.equal((output().match(/Allow /g) || []).length, 0);
+	},
+);
+
+// Exercise distinct remote addresses deterministically, without relying on
+// multiple physical interfaces or file-watcher event timing.
+const { code } = await transform(
+	await readFile(new URL("../src/security.ts", import.meta.url), "utf8"),
+	{ loader: "ts", format: "esm" },
+);
+const { deviceApprovalGuard } = await import(
+	`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`
+);
+
+test("shares pending answers, serializes prompts, and denies after stdin closes", async (t) => {
+	const input = new PassThrough();
+	t.mock.getter(process, "stdin", () => input);
+	const prompts = [];
+	t.mock.method(process.stdout, "write", (chunk) => {
+		prompts.push(`${chunk}`);
+		return true;
+	});
+	const guard = deviceApprovalGuard();
+	t.after(() => guard.close());
+	/** @param {string} address */
+	const request = (address) =>
+		new Promise((resolve) => {
+			const res = {
+				statusCode: 200,
+				setHeader() {},
+				end() {
+					resolve(res.statusCode);
+				},
+			};
+			guard(
+				{
+					socket: { remoteAddress: address },
+					headers: { "user-agent": "test" },
+				},
+				res,
+				() => resolve(200),
+			);
+		});
+	const first = request("192.0.2.1");
+	const concurrent = request("192.0.2.1");
+	const completed = [];
+	void first.then((status) => completed.push(status));
+	void concurrent.then((status) => completed.push(status));
+	await Promise.resolve();
+	assert.deepEqual(completed, []);
+	assert.equal(prompts.length, 1);
+	assert.equal(await request("192.0.2.2"), 403);
+	input.write("y\n");
+	assert.deepEqual(await Promise.all([first, concurrent]), [200, 200]);
+	assert.equal(await request("192.0.2.1"), 200);
+	const retry = request("192.0.2.2");
+	assert.equal(prompts.length, 2);
+	input.write("\n");
+	assert.equal(await retry, 403);
+	assert.equal(await request("192.0.2.2"), 403);
+	const pending = request("192.0.2.3");
+	input.end();
+	assert.equal(await pending, 403);
+	assert.equal(await request("192.0.2.4"), 403);
+	assert.equal(prompts.length, 3);
+	for (const address of ["127.0.0.2", "::1", "::ffff:127.0.0.2"]) {
+		assert.equal(await request(address), 200);
+	}
+});
+
+test("unavailable stdin denies remote requests without prompting", async (t) => {
+	t.mock.getter(process, "stdin", () => {
+		throw new Error("stdin unavailable");
+	});
+	const guard = deviceApprovalGuard();
+	t.after(() => guard.close());
+	const status = await new Promise((resolve) => {
+		const res = {
+			statusCode: 200,
+			setHeader() {},
+			end() {
+				resolve(res.statusCode);
+			},
+		};
+		guard({ socket: { remoteAddress: "192.0.2.1" }, headers: {} }, res, () =>
+			resolve(200),
+		);
+	});
+	assert.equal(status, 403);
 });
 
 test("GET /src", async (_t) => {
