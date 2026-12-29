@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.0 (2026-12-29)
+
+### Breaking Changes
+
+- require a token on non-loopback hosts (#730) ([40c232e](https://github.com/gjbkz/sable/commit/40c232e3e058fcae6074eb07539fcf9b2eab3157))
+
+### Continuous Integration
+
+- stage npm releases with shared workflow ([46fcea1](https://github.com/gjbkz/sable/commit/46fcea12c2a22f218efb687231ec5a5ef4adb815))
+
+### Dependency Upgrades
+
+- **renovate:** update dependency @types/node to v25.9.13 (#727) ([2c0d71e](https://github.com/gjbkz/sable/commit/2c0d71ed354b9cda535ce59d828cc8d428e92383))
+- **renovate:** update dependency @biomejs/biome to v2.6.10 (#726) ([3633bb5](https://github.com/gjbkz/sable/commit/3633bb56f014262405d7474d6b6b39f05fd8aa33))
+- **renovate:** update all non-major dependencies (#724) ([9affc14](https://github.com/gjbkz/sable/commit/9affc14d1b07565c98e871357bda03c1722a55cc))
+- **renovate:** update dependency @biomejs/biome to v2.6.8 (#723) ([e6244ad](https://github.com/gjbkz/sable/commit/e6244ad2ebaf6c88a6d28d3ff3980d3f53f441bb))
+- **renovate:** update dependency @biomejs/biome to v2.6.7 (#722) ([d90a948](https://github.com/gjbkz/sable/commit/d90a94883fec573d1742507346f9ee4bed706659))
+- update non-major development dependencies and format documentation (#721) ([f21743c](https://github.com/gjbkz/sable/commit/f21743c3b70ec8e1e680015b2c6d6d97fe84fdf6))
+- remove npm-run-all dependency ([42144e4](https://github.com/gjbkz/sable/commit/42144e44f669ff6264bfffd8e04a147bfaec125a))
+
 ## v0.6.0 (2026-08-10)
 
 ### Bug Fixes
