@@ -90,10 +90,14 @@ interface SableOptions extends Partial<MiddlewareOptions> {
 ### Security
 
 Sable listens on `127.0.0.1` by default. With `--host 0.0.0.0` or `--host ::`,
-Sable prints a URL with a random token at startup; open it using the server's
-network address. Every request, including file operations, then requires that
-token, which is kept in a cookie. The token and files travel over plain HTTP,
-so use a trusted network and do not serve directories containing secrets.
+Sable prints URLs for the server's network addresses. Open one on another device;
+the terminal asks `Allow <address> (<User-Agent>)? [y/N]`. Enter `y` to allow that
+IP address, including enabled file operations. Any other answer denies it. The
+answer is remembered until the server stops. Loopback requests always pass.
+Without stdin, non-loopback requests are denied.
+
+Approval is per IP address, and files travel over plain HTTP. Use a trusted
+network and do not serve directories containing secrets.
 
 File operation requests are limited to the same origin and to a 10 MiB body by
 default. Use `maxFileOperationBytes` to choose a different positive limit.

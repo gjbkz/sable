@@ -1,14 +1,14 @@
-import { randomBytes } from "node:crypto";
 import * as http from "node:http";
+import { networkInterfaces } from "node:os";
 import connect from "connect";
 import * as staticLivereload from "middleware-static-livereload";
 import {
 	defaultHost,
 	defaultMaxFileOperationBytes,
+	deviceApprovalGuard,
 	isLoopbackHost,
 	pathGuard,
 	protectFileOperations,
-	tokenGuard,
 } from "./security.ts";
 
 export { LogLevel } from "middleware-static-livereload";
@@ -77,12 +77,10 @@ export const startServer = async (
 			"maxFileOperationBytes must be a positive safe integer",
 		);
 	}
-	const token = isLoopbackHost(host)
-		? null
-		: randomBytes(24).toString("base64url");
+	const approvalGuard = isLoopbackHost(host) ? null : deviceApprovalGuard();
 	const app = connect();
-	if (token !== null) {
-		app.use(tokenGuard(token));
+	if (approvalGuard) {
+		app.use(approvalGuard);
 	}
 	app.use(pathGuard);
 	for (const middleware of options.middlewares || []) {
@@ -97,15 +95,24 @@ export const startServer = async (
 		),
 	);
 	const server = http.createServer(app);
+	server.once("close", () => approvalGuard?.close());
 	return await new Promise<http.Server>((resolve, reject) => {
 		server.once("listening", () => {
 			const addressInfo = server.address();
 			if (addressInfo && typeof addressInfo === "object") {
 				const { address, family, port } = addressInfo;
 				const portSuffix = port === 80 ? "" : `:${port}`;
-				const hostname = family === "IPv6" ? `[${address}]` : host;
-				const tokenSuffix = token === null ? "" : `/?token=${token}`;
-				process.stdout.write(`http://${hostname}${portSuffix}${tokenSuffix}\n`);
+				const hostnames =
+					host === "0.0.0.0" || host === "::"
+						? Object.values(networkInterfaces()).flatMap((entries) =>
+								(entries || [])
+									.filter((entry) => entry.family === "IPv4" && !entry.internal)
+									.map((entry) => entry.address),
+							)
+						: [family === "IPv6" ? `[${address}]` : host];
+				for (const hostname of new Set(hostnames)) {
+					process.stdout.write(`http://${hostname}${portSuffix}\n`);
+				}
 			}
 			resolve(server);
 		});
